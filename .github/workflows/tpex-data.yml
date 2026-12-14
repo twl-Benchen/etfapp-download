@@ -1,0 +1,50 @@
+# 櫃買上櫃 ETF 資料轉送：給 ETFAPP 網頁版的 Worker 讀 (櫃買擋了 Cloudflare，GitHub 的機器抓得到)。
+# 資料寫到 data 分支的 tpex/latest.json，main 分支 (App 下載頁) 不會被改到。
+# 資料來源：證券櫃檯買賣中心，政府資料開放授權條款第 1 版。
+name: 櫃買資料轉送
+
+on:
+  schedule:
+    # GitHub 的 cron 是 UTC，星期 1 = 週一 (和 Cloudflare 不一樣，Cloudflare 的 1 = 週日)。
+    # UTC 週一～五 09:17、12:17、23:17 = 台北週一～五 17:17、20:17，和週二～六 07:17。
+    # 比 Worker 讀取 (台北 17:40、20:40、07:40) 早 23 分鐘；GitHub 排程常會晚，晚了就等 Worker 下一輪。
+    - cron: '17 9,12,23 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tpex-data
+  cancel-in-progress: false
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: main
+          sparse-checkout: .github
+      - uses: actions/checkout@v5
+        with:
+          ref: data
+          path: data
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: 抓櫃買資料
+        run: node main/.github/scripts/tpex-relay.mjs data
+      - name: 有變動才 commit
+        working-directory: data
+        run: |
+          git add tpex
+          if git diff --cached --quiet; then
+            echo "沒有變動"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "更新上櫃 ETF 資料 $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push
