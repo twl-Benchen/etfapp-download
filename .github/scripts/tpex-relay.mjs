@@ -5,8 +5,9 @@
  * 這支腳本只做「抓、挑出 ETF、存檔」，不改內容；解析和檢查都在 Worker 做 (有測試)。
  *
  * 抓四份，各自重試 3 次 (間隔 2、4、8 秒)、20 秒逾時、不跟隨轉址：
- *   quotes     上櫃收盤行情 OpenAPI (成交量含零股，和證交所 STOCK_DAY_ALL 一致；Worker 優先用這份)
- *   quotesWeb  上櫃收盤行情網站版 (只有整張；OpenAPI 壞掉時 Worker 才用)
+ *   quotes     上櫃收盤行情 OpenAPI (成交量含零股，和證交所 STOCK_DAY_ALL 一致；台北晚上約 20:00 才更新到當天)
+ *   quotesCsv  上櫃收盤行情開放資料 CSV (data.gov.tw 11371；當天下午就有，但成交量只有整張。
+ *              OpenAPI 還沒更新時 Worker 先用這份，OpenAPI 更新後換掉)
  *   exright    除權除息預告 OpenAPI
  *   halts      暫停交易 OpenAPI
  * 某一份抓不到：沿用上一版 latest.json 的那一份，並列在 errors。全部抓不到：不寫檔、以失敗結束。
@@ -30,14 +31,34 @@ const RETRY_WAITS = [2_000, 4_000, 8_000]
 
 const URLS = {
   quotes: 'https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes',
-  quotesWeb: 'https://www.tpex.org.tw/www/zh-tw/afterTrading/otc?type=EW&response=json',
+  quotesCsv: 'https://www.tpex.org.tw/web/stock/aftertrading/otc_quotes_no1430/stk_wn1430_result.php?l=zh-tw&se=EW&o=data',
   exright: 'https://www.tpex.org.tw/openapi/v1/tpex_exright_prepost',
   halts: 'https://www.tpex.org.tw/openapi/v1/tpex_spendi_history',
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-async function getJson(url) {
+/** CSV 一行拆欄位 (欄位用雙引號包，引號內可能有逗號、"" 是一個引號) */
+function csvFields(line) {
+  const out = []
+  let cur = ''
+  let quoted = false
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]
+    if (quoted) {
+      if (ch === '"' && line[i + 1] === '"') (cur += '"'), i++
+      else if (ch === '"') quoted = false
+      else cur += ch
+    } else if (ch === '"') quoted = true
+    else if (ch === ',') out.push(cur), (cur = '')
+    else cur += ch
+  }
+  out.push(cur)
+  return out
+}
+
+/** 抓文字；.json 以外 (CSV) 不解析 */
+async function getText(url) {
   let last
   for (let attempt = 0; attempt <= RETRY_WAITS.length; attempt++) {
     try {
@@ -47,7 +68,7 @@ async function getJson(url) {
         headers: { accept: 'application/json, */*', 'user-agent': 'Mozilla/5.0 (etfapp tpex-relay)' },
       })
       if (res.status !== 200) throw new Error(`HTTP ${res.status}${res.headers.get('location') ? ` → ${res.headers.get('location')}` : ''}`)
-      return JSON.parse((await res.text()).trim())
+      return (await res.text()).trim()
     } catch (e) {
       last = e
       console.log(`  第 ${attempt + 1} 次失敗：${e instanceof Error ? e.message : e}`)
@@ -65,10 +86,12 @@ const PICK = {
     if (!Array.isArray(body)) throw new Error('不是陣列')
     return body.filter((r) => isEtf(r.SecuritiesCompanyCode))
   },
-  quotesWeb: (body) => {
-    const t = body?.tables?.[0]
-    if (!t?.date || !Array.isArray(t.fields) || !Array.isArray(t.data)) throw new Error('沒有 tables[0]')
-    return { date: t.date, fields: t.fields, rows: t.data.filter((r) => isEtf(r[0])) }
+  // CSV：表頭照抄，資料列只留 ETF (第 2 欄是代號)；欄位內容不改
+  quotesCsv: (text) => {
+    const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/).filter((l) => l.trim())
+    const head = csvFields(lines[0] ?? '').map((h) => h.trim())
+    if (!head.includes('代號') || !head.includes('收盤')) throw new Error('CSV 表頭不對')
+    return { head, rows: lines.slice(1).map(csvFields).filter((r) => isEtf(r[1])) }
   },
   exright: (body) => {
     if (!Array.isArray(body)) throw new Error('不是陣列')
@@ -95,7 +118,8 @@ let okCount = 0
 for (const [key, url] of Object.entries(URLS)) {
   console.log(`抓 ${key}：${url}`)
   try {
-    out[key] = PICK[key](await getJson(url))
+    const text = await getText(url)
+    out[key] = PICK[key](key === 'quotesCsv' ? text : JSON.parse(text))
     okCount++
     const n = Array.isArray(out[key]) ? out[key].length : out[key].rows.length
     console.log(`  ETF ${n} 筆`)
@@ -117,8 +141,8 @@ if (prev && comparable(prev) === comparable(out)) {
   process.exit(0)
 }
 
-// 行情日期 (民國 1151214 → 2026-12-14)；檔名用，取不到就只寫 latest
-const roc = String(out.quotes?.[0]?.Date ?? '')
+// 行情日期 (民國 1151214 → 2026-12-14，OpenAPI 和 CSV 取較新的)；檔名用，取不到就只寫 latest
+const roc = [String(out.quotes?.[0]?.Date ?? ''), String(out.quotesCsv?.rows?.[0]?.[0] ?? '')].filter((d) => /^\d{7}$/.test(d)).sort().at(-1) ?? ''
 const day = /^\d{7}$/.test(roc) ? `${Number(roc.slice(0, 3)) + 1911}-${roc.slice(3, 5)}-${roc.slice(5, 7)}` : null
 
 await mkdir(join(OUT_DIR, 'tpex'), { recursive: true })
